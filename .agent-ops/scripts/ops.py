@@ -73,14 +73,14 @@ def locked(path):
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise OpsError(f"Another operation holds {path.name}; retry shortly") from error
-        yield
+        yield stream.fileno()
 
 
-def git(path, *args):
+def git(path, *args, pass_fds=()):
     try:
         completed = subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null", *args],
-            cwd=path, capture_output=True, check=True, timeout=30,
+            cwd=path, capture_output=True, check=True, timeout=30, pass_fds=pass_fds,
         )
     except subprocess.CalledProcessError as error:
         raise OpsError(error.stderr.decode(errors="replace").strip()
@@ -88,7 +88,7 @@ def git(path, *args):
     return completed.stdout.decode("utf-8")
 
 
-def clean_head(worktree, branch, root):
+def clean_head(worktree, branch, root, *, include_ignored=False):
     require(worktree.is_dir(), "Expected worktree is missing")
     expected_ref = f"refs/heads/{branch}" if branch is not None else "HEAD"
     require(git(worktree, "rev-parse", "--show-toplevel").rstrip("\n") == str(worktree)
@@ -97,7 +97,9 @@ def clean_head(worktree, branch, root):
     common = (worktree / git(worktree, "rev-parse", "--git-common-dir").rstrip("\n")).resolve()
     expected = (root / git(root, "rev-parse", "--git-common-dir").rstrip("\n")).resolve()
     require(common == expected, "Worktree belongs to a different repository")
-    require(not git(worktree, "status", "--porcelain", "--untracked-files=all"), "Dirty worktree")
+    flags = ("--ignored",) if include_ignored else ()
+    require(not git(worktree, "status", "--porcelain", "--untracked-files=all", *flags),
+            "Dirty worktree")
     return git(worktree, "rev-parse", "HEAD").strip()
 
 
@@ -200,7 +202,34 @@ def command(value):
     return value
 
 
-def adapter(argv, payload, cwd, timeout):
+def adapter_object(output):
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate JSON key")
+            result[key] = value
+        return result
+
+    def finite_float(source):
+        value = float(source)
+        if not math.isfinite(value):
+            raise ValueError("Non-finite JSON number")
+        return value
+
+    def invalid_constant(_source):
+        raise ValueError("Invalid JSON constant")
+
+    result = json.loads(output.decode("utf-8"), object_pairs_hook=unique_object,
+                        parse_float=finite_float, parse_constant=invalid_constant)
+    if not isinstance(result, dict):
+        raise ValueError("Expected a JSON object")
+    # Reject escaped, unpaired surrogates anywhere in the response.
+    json.dumps(result, ensure_ascii=False).encode("utf-8")
+    return result
+
+
+def adapter(argv, payload, cwd, timeout, *, pass_fds=()):
     """Run one process group with bounded output and an isolated invocation."""
     environment = {"PATH": os.defpath, "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
                    "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
@@ -212,7 +241,7 @@ def adapter(argv, payload, cwd, timeout):
         try:
             process = subprocess.Popen(
                 argv, cwd=cwd, env=environment, stdin=request, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, start_new_session=True,
+                stderr=subprocess.STDOUT, start_new_session=True, pass_fds=pass_fds,
             )
         except OSError:
             return "LAUNCH_ERROR", None
@@ -234,7 +263,7 @@ def adapter(argv, payload, cwd, timeout):
                 if status:
                     return f"EXIT_{status}".replace("-", "SIGNAL_"), None
                 try:
-                    result = json.loads(output)
+                    result = adapter_object(output)
                 except (ValueError, UnicodeError, RecursionError):
                     return "INVALID_JSON", None
                 return None, result

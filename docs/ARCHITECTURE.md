@@ -101,6 +101,15 @@ and 8 KiB combined stdout and stderr per invocation. The runner terminates an
 adapter that exceeds either bound with its local process group. An interrupted
 runner leaves a reserved round and requires review before dispatch continues.
 
+The runner records each verification worktree's run ID, round, and commit
+before creating it. The Git registration stores an ownership receipt, and the
+verifier inherits the snapshot lock. On re-entry, the runner tries to acquire
+that lock and checks the registration, commit, and checkout before removing
+the recorded worktree through Git's ordinary removal command. A live verifier,
+changed or unclear ownership, or extra files including ignored files hold the
+run at the gate. Recovery leaves unrelated
+worktrees and earlier scratch directories in place.
+
 The circuit breaker compares consecutive fingerprints. Process failures use
 the stage and an exit, timeout, or protocol code. Workers may emit a stable
 domain error. An unmet DoD uses the sorted set of failing metrics. Commit SHAs,
@@ -137,8 +146,9 @@ Resolve any reported branch or worktree conflict before retrying.
 
 Commands are operator-supplied JSON argv arrays. The runner executes them
 directly with a small environment. Use absolute paths for executables and
-scripts. stdin carries one JSON object. stdout carries one JSON response, and
-stderr should stay quiet. Return a nonzero exit code for process failure.
+scripts. stdin and stdout each carry one UTF-8 JSON object, and stderr should
+stay quiet. Duplicate keys at any depth, non-finite numbers, and malformed
+responses fail decoding. Return a nonzero exit code for process failure.
 
 | Adapter | Working directory and stdin | Response |
 | --- | --- | --- |
@@ -165,8 +175,10 @@ The runner extracts the verifier's Python file from the starting commit and
 executes it with `python -I`. It evaluates the submitted SHA once in the
 temporary checkout and checks both checkouts before accepting the result.
 An observed change pauses the run and preserves the previous candidate,
-progress, and measurements. Keep checks self-contained or supply trusted
-dependencies through the runtime environment. Keep fixture definitions and
+progress, and measurements. Malformed responses and invalid metric objects
+also pause before the runner adopts the new candidate. Write temporary
+verifier output to the private round directory. Keep checks self-contained or
+supply trusted dependencies through the runtime environment. Keep fixture definitions and
 workload generation independent of candidate edits. A verifier that executes
 candidate code needs its own sandbox.
 

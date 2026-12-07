@@ -2,9 +2,11 @@
 
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -18,7 +20,8 @@ import cleanup_manager
 import lessons
 import run_stateless_loop
 from lessons import add, relevant
-from ops import OpsError, adapter, git
+from ops import OpsError, adapter, git, locked
+from verification_snapshot import create_snapshot, snapshot_lock
 
 
 class LifecycleTests(unittest.TestCase):
@@ -69,6 +72,11 @@ class LifecycleTests(unittest.TestCase):
         git(self.worktree, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
             "commit", "-m", f"Use {mode} serving", "--", "serving.json")
         return git(self.worktree, "rev-parse", "HEAD").strip()
+
+    def install_verifier(self, source):
+        (self.repo / "verify.py").write_text(source)
+        git(self.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-m", "Install fixture verifier", "--", "verify.py")
 
     def test_verified_lifecycle_preserves_evidence_and_branch(self):
         self.spawn()
@@ -188,6 +196,16 @@ print(json.dumps({"status": "done", "version": request["version"], "task_id": re
         self.loop(manager=manager, code=2)
         self.assertEqual(self.state()["gate"]["reason"], "Confirm baseline")
 
+    def test_duplicate_manager_task_stops_before_worker(self):
+        self.spawn()
+        manager = [sys.executable, "-c", 'print(\'{"task":"first","task":"second"}\')']
+        self.loop(manager=manager, code=2)
+        state = self.state()
+        self.assertEqual(state["failure"], "MANAGER/INVALID_JSON")
+        self.assertEqual(state["head"], state["base"])
+        self.assertEqual(git(self.worktree, "rev-parse", "HEAD").strip(), state["base"])
+        self.assertIsNone(state["candidate"])
+
     def assert_worker_commit_requires_review(self, ending, failure):
         self.spawn()
         worker = [sys.executable, "-c", """
@@ -220,6 +238,10 @@ result = runpy.run_path(sys.argv[1])["worker"](request)
 
     def test_invalid_response_after_commit_is_gated(self):
         self.assert_worker_commit_requires_review("print('{}')", "INVALID_RESULT")
+
+    def test_duplicate_worker_commit_is_gated(self):
+        self.assert_worker_commit_requires_review(
+            'print(\'{"commit":"different",\' + json.dumps(result)[1:])', "INVALID_JSON")
 
     def test_incomplete_worker_state_after_commit_is_gated(self):
         self.assert_worker_commit_requires_review(
@@ -326,6 +348,29 @@ raise SystemExit(7)
         self.assertEqual(self.state()["candidate"], paused["gate"]["reviewed_sha"])
         self.assertEqual(self.state()["metrics"], {})
 
+    def test_duplicate_verifier_metrics_keep_prior_candidate_and_block_report(self):
+        self.install_verifier("""
+import json, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+mode = json.loads((Path(request["worktree"]) / "serving.json").read_text())["mode"]
+if mode == "batch":
+    print('{"correctness_pct":99,"p95_ms":140}')
+else:
+    print('{"correctness_pct":100,"p95_ms":180,"p95_ms":111}')
+""")
+        self.spawn()
+        self.loop(code=2)
+        paused = self.state()
+        self.assertEqual(paused["failure"], "VERIFY/INVALID_JSON")
+        self.assertEqual(paused["head"], paused["base"])
+        self.assertEqual(paused["candidate"], git(self.worktree, "rev-parse", "HEAD^").strip())
+        self.assertEqual(paused["metrics"], {"correctness_pct": 99, "p95_ms": 140})
+        self.assertEqual(paused["view"]["summary"], "Selected batch serving.")
+        self.assertNotIn("verification", paused)
+        self.cleanup(code=1)
+        self.assertFalse((self.instance / "REPORT-012.md").exists())
+
     def test_verifier_reads_pinned_snapshot_and_live_drift_discards_evidence(self):
         self.goal.write_text(self.goal.read_text().replace('"max_rounds": 4', '"max_rounds": 1'))
         self.spawn()
@@ -334,7 +379,7 @@ raise SystemExit(7)
         self.approve(previous["gate"], "--extra-rounds", "3")
         snapshots = []
 
-        def change_live_checkout(argv, request, cwd, timeout):
+        def change_live_checkout(argv, request, cwd, timeout, **kwargs):
             if "commit" not in request:
                 return adapter(argv, request, cwd, timeout)
             snapshot = Path(request["worktree"])
@@ -343,7 +388,7 @@ raise SystemExit(7)
             self.assertEqual(git(snapshot, "rev-parse", "HEAD").strip(), request["commit"])
             self.assertEqual(git(snapshot, "rev-parse", "--symbolic-full-name", "HEAD").strip(), "HEAD")
             self.commit_mode("batch")
-            error, metrics = adapter(argv, request, cwd, timeout)
+            error, metrics = adapter(argv, request, cwd, timeout, **kwargs)
             self.assertIsNone(error)
             self.assertEqual(metrics, {"correctness_pct": 100, "p95_ms": 111})
             return error, metrics
@@ -363,6 +408,142 @@ raise SystemExit(7)
             self.assertEqual(paused[field], previous[field], field)
         self.cleanup(code=1)
         self.assertFalse((self.instance / "REPORT-012.md").exists())
+
+    def test_interrupted_verifier_only_reclaims_owned_idle_clean_snapshot(self):
+        marker = self.temp / "verifier-started"
+        release = self.temp / "release-verifier"
+        finished = self.temp / "verifier-finished"
+        self.install_verifier(f"""
+import json, sys, time
+from pathlib import Path
+checkout = Path(json.load(sys.stdin)["worktree"])
+mode = json.loads((checkout / "serving.json").read_text())["mode"]
+if mode == "batch":
+    Path({str(marker)!r}).touch()
+    deadline = time.monotonic() + 20
+    while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    try:
+        print('{{"correctness_pct":100,"p95_ms":111}}', flush=True)
+    except BrokenPipeError:
+        pass
+    finally:
+        Path({str(finished)!r}).touch()
+else:
+    print('{{"correctness_pct":100,"p95_ms":111}}')
+""")
+        self.spawn()
+        other = self.runtime / "unrelated-checkout"
+        git(self.repo, "worktree", "add", "--detach", str(other), "HEAD")
+        foreign = other / "keep.txt"
+        foreign.write_text("unrelated work\n")
+
+        args = [sys.executable, str(SCRIPTS / "run_stateless_loop.py"), "--repo", str(self.repo),
+                "--run", "GOAL-012", "--manager", json.dumps([*self.fixture, "manager"]),
+                "--worker", json.dumps([*self.fixture, "worker"])]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
+            try:
+                deadline = time.monotonic() + 10
+                while not marker.exists() and runner.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(marker.exists(), "Verifier did not start")
+                running = self.state()
+                owner = running["verification"]
+                checkout = self.instance / f'verify-{owner["round"]}-{owner["token"]}'
+                registration = self.repo / ".git" / "worktrees" / checkout.name
+                receipt = registration / "agent-ops-owner"
+                self.assertEqual(owner["run"], "GOAL-012")
+                self.assertEqual(owner["round"], 1)
+                self.assertEqual(owner["commit"], git(checkout, "rev-parse", "HEAD").strip())
+                runner.terminate()
+                runner.communicate(timeout=5)
+                self.assertEqual(runner.returncode, -signal.SIGTERM)
+
+                result = self.loop(code=2)
+                self.assertIn("holds verification.lock", result.stdout)
+                paused = self.state()
+                self.assertEqual(paused["phase"], "PAUSED")
+                self.assertEqual(paused["verification"], owner)
+                self.approve(paused["gate"], code=2)
+                self.assertTrue(checkout.is_dir())
+                self.assertTrue(registration.is_dir())
+                lock = self.instance / "verification.lock"
+                original_lock = self.temp / "original-lock"
+                lock.rename(original_lock)
+                try:
+                    lock.touch()
+                    self.assertIn("lock ownership has changed", self.loop(code=2).stdout)
+                    self.assertTrue(checkout.is_dir())
+                finally:
+                    original_lock.replace(lock)
+            finally:
+                release.touch()
+                if runner.poll() is None:
+                    runner.kill()
+
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                with locked(self.instance / "verification.lock"):
+                    break
+            except OpsError:
+                if time.monotonic() >= deadline:
+                    self.fail("Verifier did not release its snapshot lease")
+                time.sleep(0.02)
+        self.assertTrue(finished.exists())
+        self.assertEqual(self.state(), paused)
+        self.assertFalse((self.instance / "REPORT-012.md").exists())
+
+        hidden = checkout / ".agent-ops" / "runtime"
+        hidden.mkdir(parents=True)
+        (hidden / "keep.txt").write_text("ignored work\n")
+        self.assertIn("Dirty worktree", self.loop(code=2).stdout)
+        self.assertEqual((hidden / "keep.txt").read_text(), "ignored work\n")
+        (hidden / "keep.txt").unlink()
+        hidden.rmdir()
+        hidden.parent.rmdir()
+        saved_receipt = self.temp / "saved-receipt"
+        receipt.rename(saved_receipt)
+        self.assertIn("ownership", self.loop(code=2).stdout)
+        self.assertTrue(checkout.is_dir())
+        self.assertTrue(registration.is_dir())
+        self.assertEqual(self.state(), paused)
+        saved_receipt.rename(receipt)
+
+        self.loop(code=2)
+        self.loop(code=2)
+        self.assertEqual(self.state(), {key: value for key, value in paused.items() if key != "verification"})
+        self.assertFalse(checkout.exists())
+        self.assertFalse(registration.exists())
+        self.assertNotIn(str(checkout), git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertIn(str(other), git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertEqual(foreign.read_text(), "unrelated work\n")
+        self.approve(paused["gate"])
+        self.loop(manager=[sys.executable, "-c", 'print(\'{"task":"Use cache mode"}\')'])
+        self.cleanup()
+        self.assertEqual(self.state()["phase"], "DISPOSED")
+        self.assertEqual(self.state()["round"], 2)
+        self.assertEqual(foreign.read_text(), "unrelated work\n")
+
+    def test_interrupted_snapshot_removal_recovers_matching_registration(self):
+        self.spawn()
+        data = self.state()
+        data.update(phase="RUNNING", round=1)
+        with snapshot_lock(self.instance) as lease:
+            checkout = create_snapshot(self.repo, self.instance, data, data["head"], lease)
+        registration = self.repo / ".git" / "worktrees" / checkout.name
+        # Simulate removal stopping after deleting this fixture's checkout.
+        for path in checkout.iterdir():
+            path.unlink()
+        checkout.rmdir()
+        self.assertTrue(registration.exists())
+        self.loop(code=2)
+        self.assertFalse(registration.exists())
+        paused = self.state()
+        self.assertNotIn("verification", paused)
+        self.assertEqual(paused["round"], 1)
+        self.loop(code=2)
+        self.assertEqual(self.state(), paused)
 
     def test_approval_requires_new_gate_after_reviewed_sha_changes(self):
         self.spawn()
@@ -502,6 +683,21 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(error, "TIMEOUT")
         error, _ = adapter([sys.executable, "-c", "print('x'*9000)"], {}, ROOT, 5)
         self.assertEqual(error, "OUTPUT_LIMIT")
+
+    def test_adapter_rejects_ambiguous_or_nonfinite_json(self):
+        malformed = (
+            r'{"outer":{"key":1,"\u006bey":2}}',
+            '{"metric":NaN}', '{"metric":Infinity}', '{"metric":-Infinity}', '{"metric":1e999}',
+            r'{"text":"\ud800"}', '{} {}', '[]',
+        )
+        for source in malformed:
+            with self.subTest(source=source):
+                error, result = adapter([sys.executable, "-c", f"print({source!r})"], {}, ROOT, 5)
+                self.assertEqual((error, result), ("INVALID_JSON", None))
+        valid = r'{"text":"\ud83d\ude00","metric":1.25e2}'
+        error, result = adapter([sys.executable, "-c", f"print({valid!r})"], {}, ROOT, 5)
+        self.assertIsNone(error)
+        self.assertEqual(result, {"text": "😀", "metric": 125})
 
 
 class LessonRecoveryTests(unittest.TestCase):

@@ -5,6 +5,7 @@ import argparse
 import json
 import operator
 from pathlib import Path
+from subprocess import TimeoutExpired
 import sys
 import tempfile
 import uuid
@@ -14,9 +15,11 @@ from ops import (
     command, compact_text, digest, git, locked, number, parse_goal, persist, read_text,
     require, run_path,
 )
+from verification_snapshot import create_snapshot, recover_snapshot, snapshot_lock
 
 COMPARE = {"<=": operator.le, ">=": operator.ge, "==": operator.eq}
 WORKER_VERSION = 1
+SNAPSHOT_ERRORS = (OpsError, OSError, ValueError, TimeoutExpired)
 
 
 def verify_history(worktree, base, head, goal, one_step=False):
@@ -96,21 +99,21 @@ def worker_submission(error, result, proposed, task_id, prior, candidate):
     return view
 
 
-def verify_candidate(root, worktree, verifier, goal, branch, candidate):
-    snapshot = verifier.parent / "checkout"
+def verify_candidate(root, instance, worktree, verifier, goal, data, candidate):
+    branch = data["branch"]
     try:
-        git(root, "worktree", "add", "--detach", str(snapshot), candidate)
         try:
-            require(clean_head(snapshot, None, root) == candidate, "Verification snapshot changed")
-            require(clean_head(worktree, branch, root) == candidate, "Candidate changed before verification")
-            error, result = adapter([sys.executable, "-I", str(verifier)],
-                                    {"worktree": str(snapshot), "commit": candidate},
-                                    verifier.parent, goal["timeout_seconds"])
-            require(clean_head(snapshot, None, root) == candidate, "Verification snapshot changed")
+            with snapshot_lock(instance) as lease:
+                snapshot = create_snapshot(root, instance, data, candidate, lease)
+                require(clean_head(snapshot, None, root) == candidate, "Verification snapshot changed")
+                require(clean_head(worktree, branch, root) == candidate, "Candidate changed before verification")
+                error, result = adapter([sys.executable, "-I", str(verifier)],
+                                        {"worktree": str(snapshot), "commit": candidate},
+                                        verifier.parent, goal["timeout_seconds"], pass_fds=(lease,))
         finally:
-            git(root, "worktree", "remove", "--force", str(snapshot))
+            recover_snapshot(root, instance, data)
         require(clean_head(worktree, branch, root) == candidate, "Candidate changed during verification")
-    except OpsError as issue:
+    except SNAPSHOT_ERRORS as issue:
         return ("CHECKOUT_CHANGED", str(issue)), {}
     if error:
         return (error, ""), {}
@@ -174,10 +177,13 @@ def run_round(root, directory, instance, worktree, data, goal, manager, worker, 
             return None
         verifier = spool / "verify.py"
         atomic_write(verifier, git(worktree, "show", f'{data["base"]}:{goal["verifier"]}'))
-        failure, metrics = verify_candidate(root, worktree, verifier, goal, data["branch"], candidate)
+        failure, metrics = verify_candidate(root, instance, worktree, verifier, goal, data, candidate)
         if failure and failure[0] == "CHECKOUT_CHANGED":
             record_failure(data, "VERIFY", failure[0])
             return f"Verification checkout requires review: {failure[1]}"
+        if failure and failure[0] in ("INVALID_JSON", "INVALID_METRICS"):
+            record_failure(data, "VERIFY", failure[0])
+            return f'Verifier response requires review: {data["failure"]}'
         data.update(candidate=candidate, view=view, metrics=metrics)
         if failure:
             record_failure(data, "VERIFY", *failure)
@@ -239,6 +245,14 @@ def main():
         require(digest(source) == data["goal_sha"], "GOAL changed after provisioning")
         goal = parse_goal(source)
         worktree = directory / "worktrees" / data["worktree"]
+        try:
+            recover_snapshot(root, instance, data)
+        except SNAPSHOT_ERRORS as issue:
+            reason = f"Verification snapshot recovery deferred: {issue}"
+            if data["phase"] != "PAUSED":
+                return pause(root, instance, worktree, data, f"Interrupted round; {reason}")
+            print(reason)
+            return show_gate(data)
         if args.approve:
             return approve(root, instance, worktree, data, goal, args)
         if args.refresh_gate:
