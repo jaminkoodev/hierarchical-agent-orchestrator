@@ -18,9 +18,7 @@ from ops import (
 COMPARE = {"<=": operator.le, ">=": operator.ge, "==": operator.eq}
 
 
-def verify_history(worktree, data, goal, one_step=False):
-    head = clean_head(worktree, data)
-    base = data["head"] if one_step else data["base"]
+def verify_history(worktree, base, head, goal, one_step=False):
     ancestry = git(worktree, "rev-list", "--parents", f"{base}..{head}").splitlines()
     if ancestry:
         require(ancestry[-1].split()[1:] == [base]
@@ -34,15 +32,29 @@ def verify_history(worktree, data, goal, one_step=False):
         for path in filter(None, paths.split("\0")):
             require(any(path == allowed or path.startswith(allowed + "/")
                         for allowed in goal["allowed_paths"]), f"Path outside goal scope: {path!r}")
-    return head
 
 
-def pause(instance, data, reason):
-    data["phase"] = "PAUSED"
-    data["gate"] = {"id": uuid.uuid4().hex[:12], "reason": reason}
-    persist(instance, data)
-    print(f'PAUSED | run={data["id"]} | gate={data["gate"]["id"]} | reason={reason}')
+def show_gate(data):
+    gate = data["gate"]
+    reviewed_sha = gate.get("reviewed_sha") or "unavailable"
+    print(f'PAUSED | run={data["id"]} | gate={gate["id"]} | review_sha={reviewed_sha} | reason={gate["reason"]}')
     return 2
+
+
+def save_gate(instance, data, reason, reviewed_sha):
+    data.update(phase="PAUSED", gate={
+        "id": uuid.uuid4().hex[:12], "reason": reason, "reviewed_sha": reviewed_sha,
+    })
+    persist(instance, data)
+    return show_gate(data)
+
+
+def pause(root, instance, worktree, data, reason):
+    try:
+        reviewed_sha = clean_head(worktree, data, root)
+    except OpsError:
+        reviewed_sha = None
+    return save_gate(instance, data, reason, reviewed_sha)
 
 
 def record_failure(data, stage, error, name=""):
@@ -61,12 +73,27 @@ def worker_state(path):
     return view
 
 
-def verify_candidate(worktree, verifier, goal, data):
+def worker_submission(error, result, proposed, new_commit):
+    require(not error, error)
+    if (isinstance(result, dict) and set(result) == {"status", "error"}
+            and result["status"] == "failed" and isinstance(result["error"], str)
+            and ERROR_CODE.fullmatch(result["error"])):
+        raise OpsError(result["error"])
+    require(result == {"status": "done"}, "INVALID_RESULT")
+    try:
+        view = worker_state(proposed)
+    except (OpsError, OSError, UnicodeError) as issue:
+        raise OpsError("INVALID_STATE") from issue
+    require(new_commit, "MISSING_COMMIT")
+    return view
+
+
+def verify_candidate(root, worktree, verifier, goal, data, candidate):
     try:
         error, result = adapter([sys.executable, "-I", str(verifier)],
-                                {"worktree": str(worktree), "commit": data["head"]},
+                                {"worktree": str(worktree), "commit": candidate},
                                 verifier.parent, goal["timeout_seconds"])
-        require(clean_head(worktree, data) == data["head"], "Verifier changed candidate")
+        require(clean_head(worktree, data, root) == candidate, "Verifier changed candidate")
     except OpsError:
         return ("CHECKOUT_CHANGED", "")
     if error:
@@ -81,7 +108,7 @@ def verify_candidate(worktree, verifier, goal, data):
     return ("DOD_UNMET", ",".join(unmet)) if unmet else None
 
 
-def run_round(directory, instance, worktree, data, goal, manager, worker):
+def run_round(root, directory, instance, worktree, data, goal, manager, worker, prior):
     timeout = goal["timeout_seconds"]
     with tempfile.TemporaryDirectory(prefix="round-", dir=directory) as scratch:
         spool = Path(scratch)
@@ -103,6 +130,10 @@ def run_round(directory, instance, worktree, data, goal, manager, worker):
                 and compact_text(decision["task"], 400)):
             record_failure(data, "MANAGER", "INVALID_DECISION")
             return None
+        try:
+            require(clean_head(worktree, data, root) == prior, "Unexpected HEAD")
+        except OpsError as issue:
+            return f"Checkout changed before Worker dispatch: {issue}"
         task = spool / "TASK.md"
         scope = "\n".join(f"- {path}" for path in goal["allowed_paths"])
         atomic_write(task, f'# TASK\n\n{decision["task"]}\n\n## Allowed paths\n\n{scope}\n')
@@ -112,59 +143,59 @@ def run_round(directory, instance, worktree, data, goal, manager, worker):
             "task": str(task), "snapshot": str(proposed), "round": data["round"],
         }, worktree, timeout)
         try:
-            prior = data["head"]
-            data["head"] = verify_history(worktree, data, goal, one_step=True)
+            candidate = clean_head(worktree, data, root)
+            verify_history(worktree, prior, candidate, goal, one_step=True)
         except OpsError as issue:
             return f"Worker handoff requires review: {issue}"
-        if error:
-            record_failure(data, "WORKER", error)
-            return None
-        if not (isinstance(result, dict) and (
-            result == {"status": "done"} or (
-                set(result) == {"status", "error"} and result["status"] == "failed"
-                and isinstance(result["error"], str) and ERROR_CODE.fullmatch(result["error"])
-            )
-        )):
-            record_failure(data, "WORKER", "INVALID_RESULT")
-            return None
         try:
-            data["view"] = worker_state(proposed)
-        except (OpsError, OSError, UnicodeError):
-            record_failure(data, "WORKER", "INVALID_STATE")
-            return None
-        if result["status"] == "failed":
-            record_failure(data, "WORKER", result["error"])
-            return None
-        if prior == data["head"]:
-            record_failure(data, "WORKER", "MISSING_COMMIT")
+            view = worker_submission(error, result, proposed, candidate != prior)
+        except OpsError as issue:
+            record_failure(data, "WORKER", str(issue))
+            if candidate != prior:
+                return f'Worker handoff requires review: {data["failure"]}'
             return None
         verifier = spool / "verify.py"
         atomic_write(verifier, git(worktree, "show", f'{data["base"]}:{goal["verifier"]}'))
-        failure = verify_candidate(worktree, verifier, goal, data)
+        failure = verify_candidate(root, worktree, verifier, goal, data, candidate)
+        if failure and failure[0] == "CHECKOUT_CHANGED":
+            return "Verifier changed the checkout; inspect before approval"
+        data.update(candidate=candidate, view=view)
         if failure:
-            if failure[0] == "CHECKOUT_CHANGED":
-                return "Verifier changed the checkout; inspect before approval"
             record_failure(data, "VERIFY", *failure)
         else:
-            data.update(phase="VERIFIED", failure=None, streak=0)
+            data.update(phase="VERIFIED", head=candidate, candidate=None, failure=None, streak=0)
     return None
 
 
-def approve(instance, worktree, data, goal, args):
+def approve(root, instance, worktree, data, goal, args):
     require(data["phase"] == "PAUSED" and data["gate"]["id"] == args.approve,
             "Approval must match the current gate")
+    require(args.reviewed_sha and args.reviewed_sha == data["gate"].get("reviewed_sha"),
+            "Approval requires the full --reviewed-sha from the current gate")
     require(compact_text(args.note, 160), "Approval requires a one-line --note (160 UTF-8 bytes)")
     require(0 <= args.extra_rounds <= MAX_TOTAL_ROUNDS - data["limit"],
             "Additional rounds would exceed the 50-round hard cap")
     limit = data["limit"] + args.extra_rounds
     require(data["round"] < limit, "Provide additional rounds or issue a new goal at the hard cap")
-    head = verify_history(worktree, data, goal)
-    if head != data["head"]:
+    head = clean_head(worktree, data, root)
+    require(head == args.reviewed_sha, "Checkout changed since review; use --refresh-gate and review again")
+    verify_history(worktree, data["base"], head, goal)
+    require(clean_head(worktree, data, root) == head,
+            "Checkout changed during approval; use --refresh-gate and review again")
+    if head != (data["candidate"] or data["head"]):
         data["metrics"] = {}
-    data.update(head=head, phase="READY", gate=None, limit=limit, guidance=args.note, streak=0)
+        data["view"] = {"summary": "Operator accepted a candidate", "next": "Dispatch one task"}
+    data.update(candidate=head if head != data["head"] else None, phase="READY",
+                gate=None, limit=limit, guidance=args.note, streak=0)
     persist(instance, data)
     print(f'READY | run={data["id"]} | rounds={data["round"]}/{limit}')
     return 0
+
+
+def reset_legacy_handoff(data):
+    # Earlier checkpoints could record a failed Worker as the accepted head.
+    data.update(head=data["base"], candidate=None, metrics={},
+                view={"summary": "Prior checkpoint requires review", "next": "Inspect the checkout"})
 
 
 def main():
@@ -176,10 +207,13 @@ def main():
     decisions = parser.add_mutually_exclusive_group()
     decisions.add_argument("--approve", metavar="GATE_ID")
     decisions.add_argument("--reject", metavar="GATE_ID")
+    decisions.add_argument("--refresh-gate", metavar="GATE_ID", help="Issue a new gate for the current checkout")
+    parser.add_argument("--reviewed-sha", help="Full commit SHA reviewed for --approve")
     parser.add_argument("--extra-rounds", default=0, type=int)
     parser.add_argument("--note", help="Human guidance for approval or reason for rejection")
     args = parser.parse_args()
-    _, directory, instance = run_path(args.repo, args.run)
+    require(args.reviewed_sha is None or args.approve, "--reviewed-sha requires --approve")
+    root, directory, instance = run_path(args.repo, args.run)
     with locked(instance / "run.lock"):
         data = checkpoint(instance)
         source = read_text(instance / "GOAL.md", 4096)
@@ -187,7 +221,15 @@ def main():
         goal = parse_goal(source)
         worktree = directory / "worktrees" / data["worktree"]
         if args.approve:
-            return approve(instance, worktree, data, goal, args)
+            return approve(root, instance, worktree, data, goal, args)
+        if args.refresh_gate:
+            require(data["phase"] == "PAUSED" and data["gate"]["id"] == args.refresh_gate,
+                    "Gate refresh must match the current pause")
+            head = clean_head(worktree, data, root)
+            verify_history(worktree, data["base"], head, goal)
+            if "candidate" not in data:
+                reset_legacy_handoff(data)
+            return save_gate(instance, data, data["gate"]["reason"], head)
         if args.reject:
             require(data["phase"] == "PAUSED" and data["gate"]["id"] == args.reject
                     and compact_text(args.note, 160), "Rejection requires the current gate and a note")
@@ -195,39 +237,42 @@ def main():
             persist(instance, data)
             print(f'REJECTED | run={data["id"]} | worktree={data["worktree"]}')
             return 0
+        if "candidate" not in data and data["phase"] in ("READY", "RUNNING", "PAUSED"):
+            reset_legacy_handoff(data)
+            return pause(root, instance, worktree, data, "Prior checkpoint requires a fresh review")
         if data["phase"] == "RUNNING":
-            return pause(instance, data, "Interrupted round; inspect the worktree before approval")
+            return pause(root, instance, worktree, data, "Interrupted round; inspect the worktree before approval")
         if data["phase"] == "PAUSED":
-            print(f'PAUSED | run={data["id"]} | gate={data["gate"]["id"]} | reason={data["gate"]["reason"]}')
-            return 2
+            return show_gate(data)
         if data["phase"] == "VERIFIED":
             print(f'VERIFIED | run={data["id"]} | commit={data["head"]}')
             return 0
         require(data["phase"] == "READY", f'Cannot run from {data["phase"]}')
         manager, worker = command(args.manager), command(args.worker)
         while data["round"] < data["limit"]:
+            prior = data["candidate"] or data["head"]
             try:
-                require(clean_head(worktree, data) == data["head"], "Unexpected HEAD")
+                require(clean_head(worktree, data, root) == prior, "Unexpected HEAD")
             except OpsError as error:
-                return pause(instance, data, f"Checkout requires review: {error}")
+                return pause(root, instance, worktree, data, f"Checkout requires review: {error}")
             data.update(phase="RUNNING", round=data["round"] + 1)
             persist(instance, data)
             data["metrics"] = {}
-            escalation = run_round(directory, instance, worktree, data, goal, manager, worker)
+            escalation = run_round(root, directory, instance, worktree, data, goal, manager, worker, prior)
             if escalation:
-                return pause(instance, data, escalation)
+                return pause(root, instance, worktree, data, escalation)
             if data["phase"] == "VERIFIED":
                 persist(instance, data)
                 print(f'VERIFIED | run={data["id"]} | commit={data["head"]} | metrics={json.dumps(data["metrics"], sort_keys=True)}')
                 return 0
             print(f'ROUND | run={data["id"]} | round={data["round"]} | failure={data["failure"]}')
             if data["streak"] >= goal["repeat_limit"]:
-                return pause(instance, data, "Circuit breaker opened")
+                return pause(root, instance, worktree, data, "Circuit breaker opened")
             if data["round"] == data["limit"]:
                 break
             data["phase"] = "READY"
             persist(instance, data)
-        return pause(instance, data, "Maximum rounds reached")
+        return pause(root, instance, worktree, data, "Maximum rounds reached")
 
 
 if __name__ == "__main__":

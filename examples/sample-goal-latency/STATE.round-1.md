@@ -1,7 +1,8 @@
 # STATE — GOAL-012
 - Phase: READY
 - Round: 1/4
-- Commit: <batch-sha>
+- Verified baseline: <base-sha>
+- Candidate: <batch-sha>
 - Progress: Selected batch serving.
 - Next: Evaluate pinned workload.
 - Error: VERIFY/DOD_UNMET/correctness_pct,p95_ms (1 consecutive)

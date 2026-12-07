@@ -35,7 +35,7 @@ def main():
         require(git(root, "rev-parse", data["branch"]).strip() == data["head"],
                 "Branch no longer points at the verified commit")
         if data["phase"] == "VERIFIED" or worktree.exists():
-            require(clean_head(worktree, data) == data["head"], "Verified checkout changed")
+            require(clean_head(worktree, data, root) == data["head"], "Verified checkout changed")
         if data["phase"] == "VERIFIED":
             require(bool(args.lesson_trigger) == bool(args.lesson_action),
                     "Supply both lesson trigger and lesson action")

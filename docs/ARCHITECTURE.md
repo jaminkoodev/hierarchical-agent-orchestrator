@@ -33,7 +33,7 @@ sequenceDiagram
         R->>C: Verified commit and metrics
         C-->>D: REPORT pointer and candidate branch
     else Paused
-        R-->>D: Gate ID and reason for human review
+        R-->>D: Gate ID, review SHA, and reason for human review
     end
 ```
 
@@ -52,14 +52,22 @@ include it.
   dispatch, including after recovery from an interrupted write.
 - `STATE.md` projects the checkpoint into the Manager's view. It is capped at
   20 lines and 2,048 UTF-8 bytes. The Worker overwrites a separate three-line
-  proposal. The runner checks the proposal and promotes its fields.
+  proposal. The checkpoint tracks the verified baseline (`head`, initially
+  the GOAL's starting commit) and an optional retry `candidate`. Only a passing
+  pinned DoD advances the baseline. A valid Worker submission can remain the
+  retry candidate when the DoD is unmet, with its progress and measured metrics.
 - The Factory assigns branch `agent-ops/GOAL-NNN` under `worktrees/<name>`.
   Each accepted Worker handoff has a clean checkout and at most one linear
   commit modifying allowed paths. Scope checks inspect both sides of a rename.
+  A failed or invalid handoff that changes the checkout pauses for review and
+  preserves the recorded baseline and prior accepted candidate.
 - `RETROSPECTIVE.md` holds at most 12 two-line entries and 4 KiB. Cleanup
   updates it under a separate lock. The newest entry for a label and
   case-insensitive trigger wins. Displaced versions and overflow go to
-  `archive/<sha256>.md`. The Factory includes up to four active entries
+  `archive/<sha256>.md`. Cleanup records publication intent before updating
+  either file and finishes any pending publication before starting a newer one.
+  The per-run receipt in `lesson-publications/` lets cleanup resume without
+  reordering the entries. The Factory includes up to four active entries
   matching the goal's labels. Operators can review archived entries manually.
 - `REPORT-NNN.md` records the base SHA, candidate SHA, verifier path, metrics,
   thresholds, and rounds consumed. Cleanup retains the associated branch.
@@ -74,7 +82,8 @@ stateDiagram-v2
     READY --> PAUSED: checkout drift
     RUNNING --> READY: retryable failure within budget
     RUNNING --> PAUSED: repeat, budget, interruption, or escalation
-    PAUSED --> READY: human approval with current gate ID
+    PAUSED --> PAUSED: refresh gate after checkout reconciliation
+    PAUSED --> READY: human approval with current gate ID and reviewed SHA
     PAUSED --> REJECTED: human rejection with current gate ID
     RUNNING --> VERIFIED: pinned DoD passed
     VERIFIED --> FINALIZING: freeze cleanup inputs
@@ -96,13 +105,22 @@ numeric observations, and free-form output stay out of fingerprints. A
 different fingerprint starts a new streak. A passing DoD on the final round
 advances to `VERIFIED`.
 
-A paused run retains its checkout and prints a gate ID. The human reviews
-the snapshot and worktree, reconciles any unexpected processes or edits, then
-invokes `--approve <id> --note "<guidance>"`. Approval validates clean linear
-history and write scope from the base, resets the streak, and stores the latest
-guidance. Supply `--extra-rounds N` if the original budget is exhausted. The
-absolute cap is 50 rounds per goal. Approval and rejection rely on local OS
-access to the repo. A gate ID ties the decision to the current pause.
+A paused run retains its checkout and prints a gate ID, reason, and full
+`review_sha` when the expected checkout is clean. The operator reads the
+checkpoint, reviews the worktree at that SHA, and invokes
+`--approve <id> --reviewed-sha <sha> --note "<guidance>"`. Approval requires a
+paused run, the current gate and its recorded SHA, and the same SHA on the
+expected clean branch and worktree in the target Git repository. It also
+checks linear history and write scope from the base. Approval can accept
+the reviewed commit as a retry candidate, resets the streak, and stores the
+latest guidance. The runner checks the checkout again before dispatch.
+
+If the review SHA is unavailable or the checkout has changed, reconcile the
+checkout and run `--refresh-gate <id>` to issue a new gate for review. Active
+checkpoints from older versions enter this review flow before dispatch.
+Supply `--extra-rounds N` if the original budget is exhausted. The absolute cap
+is 50 rounds per goal. The CLI relies on trusted operators who share local
+OS access to the repo.
 `--reject <id> --note "<reason>"` makes the run terminal and retains its worktree.
 
 Cleanup requires passing evidence and the verified branch SHA. It writes the

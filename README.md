@@ -86,14 +86,19 @@ python3 .agent-ops/scripts/run_stateless_loop.py --repo /path/to/repo --run GOAL
 python3 .agent-ops/scripts/cleanup_manager.py --repo /path/to/repo --run GOAL-001
 ```
 
-The runner returns `2` when it prints `PAUSED`. Inspect the worktree and latest
-snapshot, then use the printed gate ID to approve or reject. Approval is a separate
-command. Invoke the loop again with the adapters to resume.
+The runner returns `2` when it prints `PAUSED`. Inspect the latest snapshot and
+the worktree at the full commit SHA printed as `review_sha`. Approve that SHA
+with the current gate ID, then invoke the loop again with the adapters.
 
 ```bash
 python3 .agent-ops/scripts/run_stateless_loop.py --repo /path/to/repo --run GOAL-001 \
-  --approve GATE_ID --extra-rounds 2 --note "Measure agreement on the unchanged workload."
+  --approve GATE_ID --reviewed-sha FULL_SHA --extra-rounds 2 \
+  --note "Measure agreement on the unchanged workload."
 ```
+
+If the checkout changed after the gate was issued, reconcile it and run
+`--refresh-gate GATE_ID` in the same CLI to obtain a new gate and SHA for review.
+Use `--reject GATE_ID --note "Reason"` to end the run and retain its checkout.
 
 Use trusted local repositories, verifiers, and adapters. A worktree separates
 checkouts while sharing host permissions and Git metadata. A provider adapter

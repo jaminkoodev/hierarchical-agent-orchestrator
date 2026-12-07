@@ -88,11 +88,14 @@ def git(path, *args):
     return completed.stdout.decode("utf-8")
 
 
-def clean_head(worktree, data):
+def clean_head(worktree, data, root):
     require(worktree.is_dir(), "Expected worktree is missing")
     require(git(worktree, "rev-parse", "--show-toplevel").rstrip("\n") == str(worktree)
-            and git(worktree, "symbolic-ref", "--short", "HEAD").strip() == data["branch"],
+            and git(worktree, "symbolic-ref", "HEAD").strip() == f'refs/heads/{data["branch"]}',
             "Unexpected worktree or branch")
+    common = (worktree / git(worktree, "rev-parse", "--git-common-dir").rstrip("\n")).resolve()
+    expected = (root / git(root, "rev-parse", "--git-common-dir").rstrip("\n")).resolve()
+    require(common == expected, "Worktree belongs to a different repository")
     require(not git(worktree, "status", "--porcelain", "--untracked-files=all"), "Dirty worktree")
     return git(worktree, "rev-parse", "HEAD").strip()
 
@@ -124,7 +127,8 @@ def snapshot(data):
         f'# STATE — {data["id"]}\n'
         f'- Phase: {data["phase"]}\n'
         f'- Round: {data["round"]}/{data["limit"]}\n'
-        f'- Commit: {data["head"]}\n'
+        f'- Verified baseline: {data["head"]}\n'
+        f'- Candidate: {data.get("candidate") or "none"}\n'
         f'- Progress: {view["summary"]}\n'
         f'- Next: {view["next"]}\n'
         f'- Error: {data["failure"] or "none"} ({data["streak"]} consecutive)\n'

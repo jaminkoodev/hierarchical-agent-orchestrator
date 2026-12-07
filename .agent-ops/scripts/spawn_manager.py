@@ -40,7 +40,7 @@ def main():
             instance.mkdir(exist_ok=True, mode=0o700)
             data = {
                 "id": goal["id"], "goal_sha": digest(source), "worktree": name,
-                "branch": branch, "head": base, "base": base,
+                "branch": branch, "head": base, "base": base, "candidate": None,
                 "phase": "PROVISIONING", "round": 0, "limit": goal["max_rounds"],
                 "failure": None, "streak": 0, "metrics": {}, "gate": None,
                 "guidance": "", "view": {"summary": "Goal accepted", "next": "Dispatch one task"},
@@ -61,9 +61,9 @@ def main():
                 git(root, "worktree", "add", str(worktree), branch)
             else:
                 git(root, "worktree", "add", "-b", branch, str(worktree), data["base"])
-        require(clean_head(worktree, data) == data["base"],
+        require(clean_head(worktree, data, root) == data["base"],
                 "Provisioned worktree differs from the expected clean checkout")
-        data["phase"] = "READY"
+        data.update(phase="READY", candidate=None)
         persist(instance, data)
     print(f'RUN | goal={instance.relative_to(root) / "GOAL.md"} | worktree={name}')
     return 0
