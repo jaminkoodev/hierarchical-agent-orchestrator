@@ -38,7 +38,7 @@ flowchart TD
 | **Director (총괄 의사결정 에이전트)** | Issues a Markdown GOAL with machine-readable limits and a quantitative Definition of Done (DoD). Reviews the REPORT and chooses the next milestone. Any implementation can take the role through this file contract. |
 | **Factory Agent** | Selects relevant retrospective entries, compiles the goal-specific persona, and provisions a dedicated branch and worktree. |
 | **Ephemeral Manager** | Starts a fresh session for each round. Reads soul.md, GOAL.md, and STATE.md, then dispatches one task or escalates. |
-| **Worker** | Executes one scoped task in the worktree, creates one commit on success, and overwrites a proposed snapshot. The runner validates and publishes it. |
+| **Worker** | Executes one scoped task and submits its commit SHA, task ID, and proposed STATE digest. The runner checks the handoff and evaluates that commit in a separate checkout. |
 
 1. **Fresh sessions.** One Manager invocation and at most one Worker invocation per round. The runtime sends zero conversation history.
 2. **Overwrite snapshots.** STATE.md stays inside 20 lines and 2 KiB. The retrospective has a fixed active budget and a cold archive.

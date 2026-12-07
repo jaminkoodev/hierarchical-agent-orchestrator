@@ -16,6 +16,7 @@ sys.path[:0] = [str(SCRIPTS), str(EXAMPLE)]
 from demo import seed
 import cleanup_manager
 import lessons
+import run_stateless_loop
 from lessons import add, relevant
 from ops import OpsError, adapter, git
 
@@ -161,13 +162,17 @@ subprocess.run(['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@exam
         worker = [sys.executable, "-c", """
 from pathlib import Path
 import json, subprocess, sys
+import hashlib
 request = json.load(sys.stdin)
 Path("verify.py").write_text("print(" + repr(json.dumps({"p95_ms": 1, "correctness_pct": 100})) + ")")
 subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                 "commit", "-m", "Change verifier", "--", "verify.py"],
                check=True, stdout=subprocess.DEVNULL)
-Path(request["snapshot"]).write_text("# STATE\\n- Progress: Replaced verifier.\\n- Next: Check.\\n")
-print(json.dumps({"status": "done"}))
+state = b"# STATE\\n- Progress: Replaced verifier.\\n- Next: Check.\\n"
+Path(request["snapshot"]).write_bytes(state)
+commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+print(json.dumps({"status": "done", "version": request["version"], "task_id": request["task_id"],
+                  "commit": commit, "state_sha256": hashlib.sha256(state).hexdigest()}))
 """]
         self.loop(worker=worker, code=2)
         self.assertEqual(self.state()["metrics"]["p95_ms"], 180)
@@ -189,7 +194,7 @@ print(json.dumps({"status": "done"}))
 from pathlib import Path
 import json, runpy, sys
 request = json.load(sys.stdin)
-runpy.run_path(sys.argv[1])["worker"](request)
+result = runpy.run_path(sys.argv[1])["worker"](request)
 """ + ending, str(EXAMPLE / "adapters.py")]
         self.loop(worker=worker, code=2)
         paused = self.state()
@@ -219,7 +224,145 @@ runpy.run_path(sys.argv[1])["worker"](request)
     def test_incomplete_worker_state_after_commit_is_gated(self):
         self.assert_worker_commit_requires_review(
             'Path(request["snapshot"]).write_text("# STATE\\n- Progress: Missing next.\\n")\n'
-            'print(\'{"status":"done"}\')', "INVALID_STATE")
+            'print(json.dumps(result))', "INVALID_STATE")
+
+    def test_legacy_done_without_submission_identity_is_gated(self):
+        self.assert_worker_commit_requires_review('print(\'{"status":"done"}\')', "INVALID_RESULT")
+
+    def test_worker_protocol_version_must_match(self):
+        self.assert_worker_commit_requires_review(
+            'print(json.dumps(dict(result, version=True)))', "INVALID_VERSION")
+
+    def test_worker_task_id_must_match(self):
+        self.assert_worker_commit_requires_review(
+            'print(json.dumps(dict(result, task_id="previous-task")))', "TASK_MISMATCH")
+
+    def test_worker_commit_must_be_full_sha(self):
+        self.assert_worker_commit_requires_review(
+            'print(json.dumps(dict(result, commit=result["commit"][:12])))', "COMMIT_MISMATCH")
+
+    def test_worker_state_must_match_submission_digest(self):
+        self.assert_worker_commit_requires_review(
+            'Path(request["snapshot"]).write_text("# STATE\\n- Progress: Other task.\\n- Next: Check.\\n")\n'
+            'print(json.dumps(result))', "STATE_MISMATCH")
+
+    def test_worker_submission_on_wrong_branch_is_gated(self):
+        self.spawn()
+        worker = [sys.executable, "-c", """
+import json, runpy, subprocess, sys
+result = runpy.run_path(sys.argv[1])["worker"](json.load(sys.stdin))
+subprocess.run(["git", "checkout", "-qb", "other-branch"], check=True)
+print(json.dumps(result))
+""", str(EXAMPLE / "adapters.py")]
+        self.loop(worker=worker, code=2)
+        paused = self.state()
+        self.assertIn("Unexpected worktree or branch", paused["gate"]["reason"])
+        self.assertIsNone(paused["gate"]["reviewed_sha"])
+        self.assertEqual(paused["head"], paused["base"])
+        self.assertIsNone(paused["candidate"])
+        self.assertEqual(paused["metrics"], {})
+
+    def test_worker_commit_replacement_after_approval_cannot_publish_evidence(self):
+        self.spawn()
+        self.loop(manager=[sys.executable, "-c", 'print(\'{"escalate":"Review before work"}\')'], code=2)
+        gate = self.state()["gate"]
+        self.approve(gate)
+        ready = self.state()
+        worker = [sys.executable, "-c", """
+from pathlib import Path
+import json, runpy, subprocess, sys
+
+request = json.load(sys.stdin)
+result = runpy.run_path(sys.argv[1])["worker"](request)
+Path(sys.argv[2]).write_text(result["commit"])
+subprocess.run([sys.executable, "-c", '''
+from pathlib import Path
+import subprocess
+subprocess.run(["git", "reset", "--hard", "HEAD^"], check=True, stdout=subprocess.DEVNULL)
+Path("serving.json").write_text('{"mode":"cache"}')
+subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-m", "Replace worker commit", "--", "serving.json"],
+               check=True, stdout=subprocess.DEVNULL)
+'''], check=True)
+print(json.dumps(result))
+""", str(EXAMPLE / "adapters.py"), str(self.temp / "submitted")]
+        self.loop(worker=worker, code=2)
+        paused = self.state()
+        replacement = git(self.worktree, "rev-parse", "HEAD").strip()
+        self.assertNotEqual(replacement, (self.temp / "submitted").read_text())
+        self.assertEqual(git(self.worktree, "rev-parse", "HEAD^").strip(), gate["reviewed_sha"])
+        self.assertEqual(paused["gate"]["reviewed_sha"], replacement)
+        self.assertNotEqual(paused["gate"]["id"], gate["id"])
+        self.assertEqual(paused["failure"], "WORKER/COMMIT_MISMATCH")
+        for field in ("head", "candidate", "view", "metrics"):
+            self.assertEqual(paused[field], ready[field], field)
+        self.cleanup(code=1)
+        self.assertFalse((self.instance / "REPORT-012.md").exists())
+
+    def test_prior_metrics_survive_manager_and_worker_failures(self):
+        self.goal.write_text(self.goal.read_text().replace('"max_rounds": 4', '"max_rounds": 1'))
+        self.spawn()
+        self.loop(code=2)
+        previous = self.state()
+        self.assertEqual(previous["metrics"], {"correctness_pct": 99, "p95_ms": 140})
+        self.approve(previous["gate"], "--extra-rounds", "4")
+        self.loop(manager=[sys.executable, "-c", "raise SystemExit(7)"], code=2)
+        blocked = self.state()
+        self.assertEqual(blocked["failure"], "MANAGER/EXIT_7")
+        self.assertEqual(blocked["metrics"], previous["metrics"])
+        self.approve(blocked["gate"])
+        worker = [sys.executable, "-c", """
+import json, runpy, sys
+runpy.run_path(sys.argv[1])["worker"](json.load(sys.stdin))
+raise SystemExit(7)
+""", str(EXAMPLE / "adapters.py")]
+        self.loop(worker=worker, code=2)
+        paused = self.state()
+        self.assertEqual(paused["failure"], "WORKER/EXIT_7")
+        self.assertNotEqual(paused["gate"]["reviewed_sha"], previous["candidate"])
+        for field in ("head", "candidate", "view", "metrics"):
+            self.assertEqual(paused[field], previous[field], field)
+        self.approve(paused["gate"])
+        self.assertEqual(self.state()["candidate"], paused["gate"]["reviewed_sha"])
+        self.assertEqual(self.state()["metrics"], {})
+
+    def test_verifier_reads_pinned_snapshot_and_live_drift_discards_evidence(self):
+        self.goal.write_text(self.goal.read_text().replace('"max_rounds": 4', '"max_rounds": 1'))
+        self.spawn()
+        self.loop(code=2)
+        previous = self.state()
+        self.approve(previous["gate"], "--extra-rounds", "3")
+        snapshots = []
+
+        def change_live_checkout(argv, request, cwd, timeout):
+            if "commit" not in request:
+                return adapter(argv, request, cwd, timeout)
+            snapshot = Path(request["worktree"])
+            snapshots.append(snapshot)
+            self.assertNotEqual(snapshot, self.worktree)
+            self.assertEqual(git(snapshot, "rev-parse", "HEAD").strip(), request["commit"])
+            self.assertEqual(git(snapshot, "rev-parse", "--symbolic-full-name", "HEAD").strip(), "HEAD")
+            self.commit_mode("batch")
+            error, metrics = adapter(argv, request, cwd, timeout)
+            self.assertIsNone(error)
+            self.assertEqual(metrics, {"correctness_pct": 100, "p95_ms": 111})
+            return error, metrics
+
+        args = ["run_stateless_loop.py", "--repo", str(self.repo), "--run", "GOAL-012",
+                "--manager", json.dumps([*self.fixture, "manager"]),
+                "--worker", json.dumps([*self.fixture, "worker"])]
+        with patch.object(sys, "argv", args), \
+                patch.object(run_stateless_loop, "adapter", side_effect=change_live_checkout):
+            self.assertEqual(run_stateless_loop.main(), 2)
+        paused = self.state()
+        self.assertEqual(paused["failure"], "VERIFY/CHECKOUT_CHANGED")
+        self.assertEqual(len(snapshots), 1)
+        self.assertFalse(snapshots[0].exists())
+        self.assertNotIn(str(snapshots[0]), git(self.repo, "worktree", "list", "--porcelain"))
+        for field in ("head", "candidate", "view", "metrics"):
+            self.assertEqual(paused[field], previous[field], field)
+        self.cleanup(code=1)
+        self.assertFalse((self.instance / "REPORT-012.md").exists())
 
     def test_approval_requires_new_gate_after_reviewed_sha_changes(self):
         self.spawn()

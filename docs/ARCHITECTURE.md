@@ -55,7 +55,10 @@ include it.
   proposal. The checkpoint tracks the verified baseline (`head`, initially
   the GOAL's starting commit) and an optional retry `candidate`. Only a passing
   pinned DoD advances the baseline. A valid Worker submission can remain the
-  retry candidate when the DoD is unmet, with its progress and measured metrics.
+  retry candidate when the DoD is unmet. The checkpoint saves progress and
+  measurements with the candidate they describe. If the candidate is retained
+  across another failed round, its measurements remain. Approving a different
+  candidate clears the previous measurements until the next verification.
 - The Factory assigns branch `agent-ops/GOAL-NNN` under `worktrees/<name>`.
   Each accepted Worker handoff has a clean checkout and at most one linear
   commit modifying allowed paths. Scope checks inspect both sides of a rename.
@@ -140,8 +143,14 @@ stderr should stay quiet. Return a nonzero exit code for process failure.
 | Adapter | Working directory and stdin | Response |
 | --- | --- | --- |
 | Manager | Private round directory. `{"goal":"GOAL.md","soul":"soul.md","state":"STATE.md"}` | `{"task":"One bounded task"}` (400 UTF-8 bytes) or `{"escalate":"Decision needed"}` (240 bytes). |
-| Worker | Candidate worktree. `{"task":"/abs/TASK.md","snapshot":"/abs/worker/STATE.md","round":1}`. TASK includes the allowed paths. | `{"status":"done"}` after creating one scoped commit, or `{"status":"failed","error":"STABLE_CODE"}`. Error codes start with an uppercase letter and use uppercase ASCII letters, digits, and underscores. |
-| Verifier | Private round directory. `{"worktree":"/abs/checkout","commit":"<sha>"}` | Exact metric keys from GOAL as finite numbers, for example `{"p95_ms":111,"correctness_pct":100}`. The runner applies `<=`, `>=`, or `==`. |
+| Worker | Candidate worktree. `{"task":"/abs/TASK.md","snapshot":"/abs/worker/STATE.md","round":1,"version":1,"task_id":"<dispatch-id>"}`. TASK includes the allowed paths. | `{"status":"done","version":1,"task_id":"<dispatch-id>","commit":"<full-sha>","state_sha256":"<digest>"}` or `{"status":"failed","error":"STABLE_CODE"}`. Error codes start with an uppercase letter and use uppercase ASCII letters, digits, and underscores. |
+| Verifier | Private round directory. `{"worktree":"/abs/checkout","commit":"<sha>"}`. The path is a temporary detached worktree at the submitted SHA. | Exact metric keys from GOAL as finite numbers, for example `{"p95_ms":111,"correctness_pct":100}`. The runner applies `<=`, `>=`, or `==`. |
+
+On success, the Worker echoes the dispatch version and unique task ID, returns
+the full SHA of the one commit it created, and hashes the exact UTF-8 bytes
+written to the proposal file with SHA-256 in lowercase hex. The runner checks
+the version, task ID, proposal hash, and submitted SHA against the clean
+checkout, expected branch, ancestry, and allowed paths.
 
 The Worker writes its proposal at the supplied path as shown below. Progress
 and next step are one line each and at most 160 UTF-8 bytes each.
@@ -153,7 +162,10 @@ and next step are one line each and at most 160 UTF-8 bytes each.
 ```
 
 The runner extracts the verifier's Python file from the starting commit and
-executes it with `python -I`. Keep checks self-contained or supply trusted
+executes it with `python -I`. It evaluates the submitted SHA once in the
+temporary checkout and checks both checkouts before accepting the result.
+An observed change pauses the run and preserves the previous candidate,
+progress, and measurements. Keep checks self-contained or supply trusted
 dependencies through the runtime environment. Keep fixture definitions and
 workload generation independent of candidate edits. A verifier that executes
 candidate code needs its own sandbox.

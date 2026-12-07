@@ -88,10 +88,11 @@ def git(path, *args):
     return completed.stdout.decode("utf-8")
 
 
-def clean_head(worktree, data, root):
+def clean_head(worktree, branch, root):
     require(worktree.is_dir(), "Expected worktree is missing")
+    expected_ref = f"refs/heads/{branch}" if branch is not None else "HEAD"
     require(git(worktree, "rev-parse", "--show-toplevel").rstrip("\n") == str(worktree)
-            and git(worktree, "symbolic-ref", "HEAD").strip() == f'refs/heads/{data["branch"]}',
+            and git(worktree, "rev-parse", "--symbolic-full-name", "HEAD").strip() == expected_ref,
             "Unexpected worktree or branch")
     common = (worktree / git(worktree, "rev-parse", "--git-common-dir").rstrip("\n")).resolve()
     expected = (root / git(root, "rev-parse", "--git-common-dir").rstrip("\n")).resolve()

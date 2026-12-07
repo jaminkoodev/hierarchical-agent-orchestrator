@@ -16,6 +16,7 @@ from ops import (
 )
 
 COMPARE = {"<=": operator.le, ">=": operator.ge, "==": operator.eq}
+WORKER_VERSION = 1
 
 
 def verify_history(worktree, base, head, goal, one_step=False):
@@ -51,7 +52,7 @@ def save_gate(instance, data, reason, reviewed_sha):
 
 def pause(root, instance, worktree, data, reason):
     try:
-        reviewed_sha = clean_head(worktree, data, root)
+        reviewed_sha = clean_head(worktree, data["branch"], root)
     except OpsError:
         reviewed_sha = None
     return save_gate(instance, data, reason, reviewed_sha)
@@ -63,8 +64,8 @@ def record_failure(data, stage, error, name=""):
     data["failure"] = key
 
 
-def worker_state(path):
-    lines = read_text(path, 512).splitlines()
+def worker_state(source):
+    lines = source.splitlines()
     require(len(lines) == 3 and lines[0] == "# STATE"
             and lines[1].startswith("- Progress: ") and lines[2].startswith("- Next: "),
             "Invalid Worker STATE format")
@@ -73,39 +74,54 @@ def worker_state(path):
     return view
 
 
-def worker_submission(error, result, proposed, new_commit):
+def worker_submission(error, result, proposed, task_id, prior, candidate):
     require(not error, error)
     if (isinstance(result, dict) and set(result) == {"status", "error"}
             and result["status"] == "failed" and isinstance(result["error"], str)
             and ERROR_CODE.fullmatch(result["error"])):
         raise OpsError(result["error"])
-    require(result == {"status": "done"}, "INVALID_RESULT")
+    require(isinstance(result, dict) and set(result) == {
+        "status", "version", "task_id", "commit", "state_sha256",
+    } and result["status"] == "done", "INVALID_RESULT")
+    require(type(result["version"]) is int and result["version"] == WORKER_VERSION, "INVALID_VERSION")
+    require(result["task_id"] == task_id, "TASK_MISMATCH")
+    require(result["commit"] == candidate, "COMMIT_MISMATCH")
+    require(candidate != prior, "MISSING_COMMIT")
     try:
-        view = worker_state(proposed)
+        source = read_text(proposed, 512)
+        view = worker_state(source)
     except (OpsError, OSError, UnicodeError) as issue:
         raise OpsError("INVALID_STATE") from issue
-    require(new_commit, "MISSING_COMMIT")
+    require(result["state_sha256"] == digest(source), "STATE_MISMATCH")
     return view
 
 
-def verify_candidate(root, worktree, verifier, goal, data, candidate):
+def verify_candidate(root, worktree, verifier, goal, branch, candidate):
+    snapshot = verifier.parent / "checkout"
     try:
-        error, result = adapter([sys.executable, "-I", str(verifier)],
-                                {"worktree": str(worktree), "commit": candidate},
-                                verifier.parent, goal["timeout_seconds"])
-        require(clean_head(worktree, data, root) == candidate, "Verifier changed candidate")
-    except OpsError:
-        return ("CHECKOUT_CHANGED", "")
+        git(root, "worktree", "add", "--detach", str(snapshot), candidate)
+        try:
+            require(clean_head(snapshot, None, root) == candidate, "Verification snapshot changed")
+            require(clean_head(worktree, branch, root) == candidate, "Candidate changed before verification")
+            error, result = adapter([sys.executable, "-I", str(verifier)],
+                                    {"worktree": str(snapshot), "commit": candidate},
+                                    verifier.parent, goal["timeout_seconds"])
+            require(clean_head(snapshot, None, root) == candidate, "Verification snapshot changed")
+        finally:
+            git(root, "worktree", "remove", "--force", str(snapshot))
+        require(clean_head(worktree, branch, root) == candidate, "Candidate changed during verification")
+    except OpsError as issue:
+        return ("CHECKOUT_CHANGED", str(issue)), {}
     if error:
-        return (error, "")
+        return (error, ""), {}
     if not isinstance(result, dict) or set(result) != set(goal["criteria"]) or not all(
         map(number, result.values())
     ):
-        return ("INVALID_METRICS", "")
-    data["metrics"] = result
+        return ("INVALID_METRICS", ""), {}
     unmet = [key for key, rule in sorted(goal["criteria"].items())
              if not COMPARE[rule["op"]](result[key], rule["value"])]
-    return ("DOD_UNMET", ",".join(unmet)) if unmet else None
+    failure = ("DOD_UNMET", ",".join(unmet)) if unmet else None
+    return failure, result
 
 
 def run_round(root, directory, instance, worktree, data, goal, manager, worker, prior):
@@ -131,7 +147,7 @@ def run_round(root, directory, instance, worktree, data, goal, manager, worker, 
             record_failure(data, "MANAGER", "INVALID_DECISION")
             return None
         try:
-            require(clean_head(worktree, data, root) == prior, "Unexpected HEAD")
+            require(clean_head(worktree, data["branch"], root) == prior, "Unexpected HEAD")
         except OpsError as issue:
             return f"Checkout changed before Worker dispatch: {issue}"
         task = spool / "TASK.md"
@@ -139,27 +155,30 @@ def run_round(root, directory, instance, worktree, data, goal, manager, worker, 
         atomic_write(task, f'# TASK\n\n{decision["task"]}\n\n## Allowed paths\n\n{scope}\n')
         proposed = spool / "worker" / "STATE.md"
         proposed.parent.mkdir()
+        task_id = uuid.uuid4().hex
         error, result = adapter(worker, {
             "task": str(task), "snapshot": str(proposed), "round": data["round"],
+            "version": WORKER_VERSION, "task_id": task_id,
         }, worktree, timeout)
         try:
-            candidate = clean_head(worktree, data, root)
+            candidate = clean_head(worktree, data["branch"], root)
             verify_history(worktree, prior, candidate, goal, one_step=True)
         except OpsError as issue:
             return f"Worker handoff requires review: {issue}"
         try:
-            view = worker_submission(error, result, proposed, candidate != prior)
+            view = worker_submission(error, result, proposed, task_id, prior, candidate)
         except OpsError as issue:
             record_failure(data, "WORKER", str(issue))
-            if candidate != prior:
+            if candidate != prior or (isinstance(result, dict) and result.get("status") == "done"):
                 return f'Worker handoff requires review: {data["failure"]}'
             return None
         verifier = spool / "verify.py"
         atomic_write(verifier, git(worktree, "show", f'{data["base"]}:{goal["verifier"]}'))
-        failure = verify_candidate(root, worktree, verifier, goal, data, candidate)
+        failure, metrics = verify_candidate(root, worktree, verifier, goal, data["branch"], candidate)
         if failure and failure[0] == "CHECKOUT_CHANGED":
-            return "Verifier changed the checkout; inspect before approval"
-        data.update(candidate=candidate, view=view)
+            record_failure(data, "VERIFY", failure[0])
+            return f"Verification checkout requires review: {failure[1]}"
+        data.update(candidate=candidate, view=view, metrics=metrics)
         if failure:
             record_failure(data, "VERIFY", *failure)
         else:
@@ -177,10 +196,10 @@ def approve(root, instance, worktree, data, goal, args):
             "Additional rounds would exceed the 50-round hard cap")
     limit = data["limit"] + args.extra_rounds
     require(data["round"] < limit, "Provide additional rounds or issue a new goal at the hard cap")
-    head = clean_head(worktree, data, root)
+    head = clean_head(worktree, data["branch"], root)
     require(head == args.reviewed_sha, "Checkout changed since review; use --refresh-gate and review again")
     verify_history(worktree, data["base"], head, goal)
-    require(clean_head(worktree, data, root) == head,
+    require(clean_head(worktree, data["branch"], root) == head,
             "Checkout changed during approval; use --refresh-gate and review again")
     if head != (data["candidate"] or data["head"]):
         data["metrics"] = {}
@@ -225,7 +244,7 @@ def main():
         if args.refresh_gate:
             require(data["phase"] == "PAUSED" and data["gate"]["id"] == args.refresh_gate,
                     "Gate refresh must match the current pause")
-            head = clean_head(worktree, data, root)
+            head = clean_head(worktree, data["branch"], root)
             verify_history(worktree, data["base"], head, goal)
             if "candidate" not in data:
                 reset_legacy_handoff(data)
@@ -252,12 +271,11 @@ def main():
         while data["round"] < data["limit"]:
             prior = data["candidate"] or data["head"]
             try:
-                require(clean_head(worktree, data, root) == prior, "Unexpected HEAD")
+                require(clean_head(worktree, data["branch"], root) == prior, "Unexpected HEAD")
             except OpsError as error:
                 return pause(root, instance, worktree, data, f"Checkout requires review: {error}")
             data.update(phase="RUNNING", round=data["round"] + 1)
             persist(instance, data)
-            data["metrics"] = {}
             escalation = run_round(root, directory, instance, worktree, data, goal, manager, worker, prior)
             if escalation:
                 return pause(root, instance, worktree, data, escalation)

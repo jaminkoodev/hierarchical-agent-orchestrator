@@ -61,7 +61,7 @@ def main():
                 git(root, "worktree", "add", str(worktree), branch)
             else:
                 git(root, "worktree", "add", "-b", branch, str(worktree), data["base"])
-        require(clean_head(worktree, data, root) == data["base"],
+        require(clean_head(worktree, branch, root) == data["base"],
                 "Provisioned worktree differs from the expected clean checkout")
         data.update(phase="READY", candidate=None)
         persist(instance, data)
